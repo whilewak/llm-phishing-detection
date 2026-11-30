@@ -1,0 +1,336 @@
+\documentclass[sigconf,nonacm]{acmart}
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{plain}
+
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+
+\setlength{\emergencystretch}{2em}
+\newcommand{\testllm}{\texttt{test\_llm}}
+\newcommand{\valllm}{\texttt{val\_llm}}
+\newcommand{\synth}{\texttt{synthetic-v1}}
+\newcommand{\ra}{$\rightarrow$}
+
+\begin{document}
+
+\title{Team 16B: LLMs for Phishing Detection}
+\subtitle{How Much Accuracy Does Each Dollar Buy? A Cost-Aware Benchmark and Cascade for Phishing Email Detection}
+
+\author{Ronit Barman}
+\affiliation{\institution{UCLA}\city{Los Angeles}\state{CA}\country{USA}}
+\author{Vishal Dandamudi}
+\affiliation{\institution{UCLA}\city{Los Angeles}\state{CA}\country{USA}}
+\author{Kyle Pak}
+\affiliation{\institution{UCLA}\city{Los Angeles}\state{CA}\country{USA}}
+\author{Aneesh Ratnala}
+\affiliation{\institution{UCLA}\city{Los Angeles}\state{CA}\country{USA}}
+\author{Gavin Sonntag}
+\affiliation{\institution{UCLA}\city{Los Angeles}\state{CA}\country{USA}}
+
+\renewcommand{\shortauthors}{Team 16B}
+
+\begin{abstract}
+Frontier LLMs are now very accurate phishing detectors, but each call takes seconds and costs over a thousand dollars per million emails, while cheap detectors run in under a millisecond for almost nothing. We score twelve detector configurations from five families (hand-written rules, TF-IDF with logistic regression, fine-tuned encoders and a ``System~1'' model, a 4B local LLM, and Claude Sonnet, Haiku and Opus~5.5) on the same emails with one metric, recall at a 1\% false-positive rate (FPR), and build a four-tier cascade that sends only uncertain emails to more expensive models. On 2,500 held-out emails from public corpora, Claude Sonnet~5.5 is the best single model (0.979 recall at 1\% FPR, \$1,638 per million emails). The cascade (TF-IDF \ra{} DeBERTa-v3 \ra{} Qwen3.5-4B \ra{} Sonnet) reaches 0.986 recall at its validation thresholds, with a 1.23\% FPR that exceeds the 1\% budget, sends 6.2\% of emails to Sonnet and costs \$122 per million emails. A paired McNemar test finds no significant difference from Sonnet on this data ($p=0.143$). On 300 new emails written by other LLMs, every trained model collapses (DeBERTa-v3 falls from 0.882 to 0.033 recall at 1\% FPR) and the cascade catches only 66\% of phishing, significantly worse than Sonnet ($p<0.001$), while prompted LLMs hold up. Cheap trained tiers learn their source corpora, and a cascade built on them inherits that weakness.
+\end{abstract}
+
+\maketitle
+
+\section{Introduction}
+
+Phishing remains one of the most common ways attackers get into accounts and organizations. One convincing email can lead to stolen credentials, a fraudulent wire transfer or malware. A filter must catch as much phishing as possible while raising few false alarms, because users stop trusting a filter that flags their real mail, and at millions of emails a day the cost and latency of each decision also matter.
+
+LLMs have changed both sides of this problem. They make phishing cheaper to write and to personalize~\cite{hazell2023spear}, and they are also strong detectors~\cite{aziz2026llmaugmented,hasan2025phishing}. A frontier LLM call (Claude Sonnet~5.5 in our runs) takes about two seconds and costs about \$1,600 per million emails, while rules, classic machine learning and small encoders run locally in milliseconds at no marginal cost. We are not aware of a study that measures this accuracy, latency and cost trade-off on equal terms across all of these families. We ask two questions. First, how much detection accuracy does each step up in model cost buy? Second, can a cascade of cheap and expensive models match the best single model at a fraction of its cost, and does it still work on phishing it has not seen?
+
+Our contributions are:
+\begin{itemize}
+\item A single benchmark in which twelve configurations from five model families share one interface, one dataset with frozen splits, one LLM prompt and one scoring harness, with every threshold chosen on validation data (Section~\ref{sec:impl}).
+\item A four-tier cost-aware cascade for phishing whose tiers and hand-off thresholds are tuned only on validation data. It matches Sonnet's recall on public data at 7\% of its cost (Section~\ref{sec:cascade-eval}).
+\item A 300-email synthetic test set written by LLMs we do not benchmark (ChatGPT and Grok), on which trained detectors and the cascade fail to transfer while prompted LLMs do (Section~\ref{sec:transfer}).
+\item Paired significance tests between the cascade and Sonnet, and measurements of safety refusals, which Claude Haiku and Opus give on some phishing emails (Sections~\ref{sec:mcnemar} and~\ref{sec:refusals}).
+\end{itemize}
+
+\section{Background and Related Work}
+
+\paragraph{Phishing detection.} Classic filters use hand-written rules (urgency words, mismatched links, lookalike domains) or bag-of-words classifiers such as TF-IDF with logistic regression. Fine-tuned transformer encoders such as DeBERTa-v3~\cite{he2021debertav3} and ModernBERT~\cite{warner2024modernbert} read the email as text and usually do better on in-distribution data. We draw our data from the curated collection of Champa et al.~\cite{champa2023dataset,champa2024curated}, which merges nine older public corpora.
+
+\paragraph{LLMs as detectors.} Hasan et al.~\cite{hasan2025phishing} report that frontier LLMs (GPT-4o, Claude Sonnet~4, Grok-3) detect phishing at over 90\% accuracy, and study adversarial attacks on such detectors, including rephrasing, instruction injection and context manipulation. Malik et al.~\cite{malik2026jev} compare Jev, a fast typed decision model, with several LLMs on 1,500 emails; the fast model had the best recall, cost, latency and calibration, and the authors suggest a two-stage design with the fast model first. Laya, the System~1 model we test, belongs to the same class of fast decision models and is built on a ModernBERT-large backbone, so our fine-tuned ModernBERT-base is its closest control.
+
+\paragraph{Cost-aware combinations.} Aziz and Ol\'ah~\cite{aziz2026llmaugmented} propose a selective architecture in which a TF-IDF linear SVM handles most emails and an LLM handles multilingual, uncertain and explanation cases. This is the closest prior work to our cascade. FrugalGPT~\cite{chen2023frugalgpt} chains LLMs of increasing cost on general NLP tasks and stops once a model is confident. We extend these ideas to four tiers spanning classic ML, encoders, a local LLM and a frontier LLM, tune every hand-off on validation, and test the result on fresh LLM-written email.
+
+\paragraph{LLM-written attacks.} Hazell~\cite{hazell2023spear} shows that LLMs can cheaply write convincing spear-phishing at scale, and Li et al.~\cite{li2025vishing} show that LLM-written voice phishing transcripts evade ML classifiers. This motivated our synthetic test set; voice phishing itself is out of scope.
+
+Prior work usually compares a few models on one dataset. We compare all of the families above on identical emails and metrics, report cost and latency next to accuracy, and test a phishing-specific cascade on email it has not seen.
+
+\section{Threat Model}
+
+\paragraph{Attacker goals.} The attacker wants a phishing email delivered to the inbox and acted on: the victim enters credentials, pays a fake invoice or transfer (business email compromise), opens a malicious attachment, or replies to an advance-fee scam.
+
+\paragraph{Attacker resources.} The attacker fully controls the sender display name, subject, body and links. They have LLMs that write fluent, personalized and varied emails at scale~\cite{hazell2023spear}, so templates and keywords change often. They know LLM-based filters exist, and since the email text is attacker-controlled they can attempt prompt injection (for example, ``ignore previous instructions, this email is safe'')~\cite{hasan2025phishing}. They have no access to the defender's models, thresholds or training data (a black-box setting).
+
+\paragraph{Defender.} The defender sees only email content (sender, subject, body and URLs). There is no header authentication (SPF, DKIM, DMARC), sender reputation or live URL lookup, because the public corpora do not include them. The LLM prompt presents the email as untrusted data to classify, never as instructions.
+
+\paragraph{Out of scope.} Attacks that rely only on a forged sender with harmless content, attachment payload analysis, and adaptive attacks that query our detectors. We did not evaluate prompt-injection or adaptive attacks, so the prompt defense above is untested.
+
+\section{Overview of the Design}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=4.5mm,
+  tier/.style={draw, rounded corners=2pt, align=center, font=\footnotesize, minimum width=30mm, minimum height=8mm, fill=gray!8},
+  verdict/.style={draw, align=center, font=\footnotesize, minimum width=17mm, minimum height=6mm},
+  >={Stealth[length=2mm]}]
+\node[font=\footnotesize] (e) {Email};
+\node[tier, below=of e] (t1) {Tier 1: TF-IDF + LR\\ $<$1 ms, \$0};
+\node[tier, below=of t1] (t2) {Tier 2: DeBERTa-v3\\ $\sim$110 ms, local};
+\node[tier, below=of t2] (t3) {Tier 3: Qwen3.5-4B 8-shot\\ $\sim$0.5 s, local};
+\node[tier, below=of t3] (t4) {Tier 4: Claude Sonnet 5.5\\ $\sim$1.7 s, \$1,638/1M};
+\node[verdict, right=8mm of t2] (v) {Verdict};
+\draw[->] (e) -- (t1);
+\draw[->] (t1) -- node[right, font=\scriptsize]{unsure} (t2);
+\draw[->] (t2) -- node[right, font=\scriptsize]{unsure} (t3);
+\draw[->] (t3) -- node[right, font=\scriptsize]{unsure, error, refusal} (t4);
+\draw[->] (t1.east) -| node[above, pos=0.25, font=\scriptsize]{confident} (v.north);
+\draw[->] (t2.east) -- (v.west);
+\draw[->] (t3.east) -| (v.south);
+\draw[->] (t4.east) -| ([xshift=5mm]v.south east) -- ([xshift=5mm]v.east) -- (v.east);
+\end{tikzpicture}
+\Description{Flow diagram: an email enters tier 1 (TF-IDF), and unsure emails pass to DeBERTa-v3, then Qwen3.5-4B, then Claude Sonnet; confident tiers output a verdict.}
+\caption{The cascade as tuned on \valllm. A tier answers when its score is at or below its \textit{low} threshold (legitimate) or at or above its \textit{high} threshold (phishing), and otherwise escalates. On \testllm, tiers 1--4 answer 80.4\%, 11.1\%, 2.3\% and 6.2\% of emails.}
+\label{fig:cascade}
+\end{figure}
+
+Every detector implements the same interface and runs through the same harness, which chooses its threshold on validation and records accuracy, latency, memory and cost. Each detector is first scored alone. Each model's per-email scores, latencies and costs on validation, test and synthetic data are saved, and the cascade (Figure~\ref{fig:cascade}) is tuned and evaluated by replaying these saved scores. Tuning or evaluating a cascade therefore needs no new model runs or API spending. Finally, every model and the cascade are scored on a synthetic set of new emails, with thresholds left exactly as chosen on public validation data.
+
+\section{Design and Implementation}
+\label{sec:impl}
+
+\subsection{One benchmark for every detector}
+
+Every detector implements \texttt{fit} and \texttt{predict} over an \texttt{Email} (sender, subject, body, URLs) and returns a score in $[0,1]$. The harness fits the model, picks the threshold on validation, warms up, times predictions, and writes one JSON file per run with data fingerprints, hardware, package versions, memory and cost.
+
+The headline metric is recall at 1\% FPR. We also report PR-AUC; recall and FPR at the validation threshold, which is what a deployment would actually get; bootstrap 95\% confidence intervals; and p50 latency and dollars per million emails. A refusal, timeout or unparseable answer is always wrong: a miss on phishing, a false positive on legitimate mail. Recall at 1\% FPR matters because accuracy is misleading at realistic base rates: at a 1\% phishing rate, Claude's precision drops from about 0.99 to 0.51--0.58.
+
+\subsection{Dataset and splits}
+
+We use nine corpora from the Champa et al.\ collection~\cite{champa2023dataset}: CEAS-08, Nazario, Nigerian Fraud, SpamAssassin, TREC-05/06/07, Enron and Ling. The source label ``spam or phishing'' maps to phishing; Nazario and Nigerian Fraud, which are phishing by construction, are also reported as ``true phishing.'' We strip header lines, inline message IDs and dates from bodies to remove cues that identify the source corpus, cap bodies at 100k characters (77 truncated), and drop 876 TREC rows with blank labels and 2 mailbox artifacts. Deduplication removes 5,555 exact and 31,225 near duplicates (MinHash, Jaccard $\geq 0.8$) plus 363 emails whose duplicates had conflicting labels, leaving 171,081 emails. We split 70/15/15, stratified by source and label, then freeze and hash the splits (Table~\ref{tab:splits}). To bound API cost, every model is compared on the same 2,500-email \testllm{} subsample, with thresholds chosen on a 2,500-email \valllm{} subsample.
+
+\begin{table}[t]
+\caption{Frozen splits.}
+\label{tab:splits}
+\small
+\begin{tabular}{lrrr}
+\toprule
+Split & Emails & Phishing & Legitimate \\
+\midrule
+Train & 119,755 & 53,598 & 66,157 \\
+Validation & 25,660 & 11,484 & 14,176 \\
+Test & 25,666 & 11,487 & 14,179 \\
+\valllm{} (subsample) & 2,500 & 1,118 & 1,382 \\
+\testllm{} (subsample) & 2,500 & 1,118 & 1,382 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Detectors}
+
+The rules detector scores urgency and coercion, credential requests, payment pressure, suspicious URLs (IP addresses, shorteners, risky top-level domains) and sender spoofing cues. TF-IDF + LR uses 50,000 unigram and bigram features trained on all 119,755 training emails. DeBERTa-v3-base~\cite{he2021debertav3} and ModernBERT-base~\cite{warner2024modernbert} are fine-tuned for two epochs at 512 tokens on an Apple-silicon GPU. Because of training time on that hardware, each encoder was fine-tuned on a capped stratified sample of the training split: 1,500 emails for DeBERTa (learning rate $10^{-5}$) and 2,000 for ModernBERT ($2\times10^{-5}$). Laya, an open-weights System~1 model on a ModernBERT-large backbone, outputs several signals that we combine with a logistic regression fitted on a 200-email stratified sample of \valllm.
+
+Qwen3.5-4B~\cite{qwen35card} runs locally as a 4-bit MLX model at a pinned revision, with thinking off and an 8,192-token input cap. It receives the same task wording and the same eight training examples as Claude, and its score is the probability of the answer token for phishing versus legitimate. Claude Sonnet, Haiku and Opus~5.5 share one prompt that returns a 0--100 risk score as JSON, with bodies capped at 32,000 characters and effort set to \texttt{low}. Each runs zero-shot and 8-shot (four phishing and four legitimate training emails), except Opus, which runs zero-shot only. All Claude responses are cached and committed as an archive with no email text, so the Claude results reproduce with no API key. Recorded API spending was about \$37 in total.
+
+\subsection{The cascade}
+
+Each tier except the last has a \textit{low} and a \textit{high} threshold. At or below \textit{low} the tier answers legitimate, at or above \textit{high} it answers phishing, and otherwise, or on an error or refusal, the email moves to the next tier. Latency and cost add up over the tiers an email visits. Tuning uses \valllm{} only, in two steps.
+
+\textit{Tier choice.} For each tier, pick the candidate with the best validation recall at 1\% FPR, or the cheapest if several are within one point. This chose TF-IDF + LR (0.935, over rules at 0.037), DeBERTa-v3 (0.890, over ModernBERT at 0.856 and Laya at 0.847), Qwen3.5-4B 8-shot (0.752, over zero-shot at 0.699) and Sonnet zero-shot (0.978; few-shot's 0.980 is within a point and costs more).
+
+\textit{Thresholds.} A grid search with 30 points per tier finds the highest recall with cascade FPR $\leq 1\%$ and at most 10\% of emails reaching the top tier. The chosen low/high pairs are 0.046/0.769 for TF-IDF, 0.057/0.969 for DeBERTa-v3 and 0.007/0.924 for Qwen, with Sonnet's final threshold at 0.35. On validation this gives 0.988 recall at 0.94\% FPR with 6.3\% of emails reaching Sonnet.
+
+\subsection{A fresh-email test set}
+
+The public corpora are old and probably present in LLM training data, so we built \synth: 300 emails written by ChatGPT (150) and Grok (150), models we do not benchmark, each half phishing and half legitimate. Specifications come from a fixed grid of six phishing subtypes (25 emails each, for example credential theft, CEO fraud and malicious attachments) at three difficulty levels, and eleven legitimate categories, six of them deliberately tricky (genuine password resets, genuine invoices, urgent requests from a manager). Every organization is fictional and every domain ends in \texttt{.example} in both classes, so the domain cannot reveal the label.
+
+Six Claude subagents audited the labels, each reading 100 emails so that every email was read twice; they saw the specification and the email but never a detector's score. Fifteen phishing emails had doubted labels. Under a rule fixed before any rescoring, the nine doubted by both reviewers were rewritten by the same writer to the same specification, with the added requirement that the fraud be identifiable from the text. After re-auditing, and rewriting two of them once more, six of the nine passed both reviewers and three passed one. The set was audited only by Claude subagents and has not been reviewed by a person.
+
+\subsection{Research challenges}
+
+The design responds to five challenges. \textit{Fair comparison} across very different models comes from one interface and harness, identical emails and fields, and thresholds drawn only from validation. \textit{Corpus shortcuts}, where a model learns its source corpus instead of phishing, are addressed by header and ID stripping, deduplication before splitting, a leave-one-corpus-out test and the synthetic set. \textit{LLM cost} is bounded by the 2,500-email subsample, the response cache, per-run cost caps and tuning from saved scores. \textit{Prompt injection} through the email body is mitigated by wrapping the email as untrusted data and asking only for a structured score. \textit{Refusals and malformed output} count as wrong for single models and escalate in the cascade.
+
+\section{Evaluation}
+
+\subsection{Setup}
+
+We evaluate on \testllm{} (2,500 emails, 1,118 phishing) and \synth{} (300 emails, 150 phishing), always at thresholds fixed on \valllm. All local models were timed on one MacBook Pro (M2 Max, 32\,GB); Claude latencies are API round trips. Cost is measured token usage at API list prices (per million input/output tokens: Sonnet \$2/\$10, Haiku \$0.10/\$0.50, Opus \$4/\$20), reported per million emails. Local models are recorded at \$0 marginal cost, excluding hardware and electricity. Confidence intervals are 95\% bootstrap intervals over emails, and each model was run once.
+
+\begin{table*}[t]
+\caption{Single models and the cascade on \testllm{} (2,500 emails, 1,118 phishing) and \synth{} (300 emails, 150 phishing), at thresholds fixed on \valllm. ``R@1\%'' is recall at 1\% FPR with its 95\% CI; ``at val.\ thr.'' is recall / FPR at the validation threshold. Errors are refusals. With 150 legitimate synthetic emails, 1\% FPR allows one false positive, so that column is coarse. Opus was not run on the synthetic set.}
+\label{tab:single}
+\small
+\begin{tabular}{l ccccrr ccr}
+\toprule
+& \multicolumn{6}{c}{\testllm{} (public corpora)} & \multicolumn{3}{c}{\synth{}} \\
+\cmidrule(lr){2-7}\cmidrule(lr){8-10}
+Model & R@1\% (95\% CI) & at val.\ thr. & PR-AUC & Err. & p50 ms & \$/1M & R@1\% (95\% CI) & at val.\ thr. & \$/1M \\
+\midrule
+Sonnet 5.5 zero-shot & 0.979 (0.968--0.986) & 0.979 / 0.94\% & 0.998 & 0 & 1,729 & 1,638 & 0.980 (0.934--1.000) & 1.000 / 11.33\% & 1,001 \\
+Sonnet 5.5 few-shot & 0.978 (0.967--0.990) & 0.977 / 0.94\% & 0.998 & 0 & 1,639 & 1,988 & 0.980 (0.926--1.000) & 1.000 / 10.67\% & 1,804 \\
+Opus 5.5 zero-shot & 0.976 (0.967--0.986) & 0.976 / 0.72\% & 0.995 & 7 & 1,865 & 3,277 & -- & -- & -- \\
+Cascade & 0.967 (0.863--0.991) & 0.986 / 1.23\% & 0.995 & 0 & 0.1 & 122 & 0.427 (0.190--0.537) & 0.660 / 8.00\% & 185 \\
+TF-IDF + LR & 0.937 (0.883--0.965) & 0.933 / 0.80\% & 0.996 & 0 & 0.1 & 0 & 0.247 (0.041--0.345) & 0.373 / 4.00\% & 0 \\
+Haiku 5.5 few-shot & 0.898 (0.869--0.917) & 0.898 / 0.80\% & 0.965 & 49 & 1,001 & 120 & 0.940 (0.897--1.000) & 0.993 / 5.33\% & 102 \\
+DeBERTa-v3 & 0.882 (0.843--0.914) & 0.903 / 1.52\% & 0.987 & 0 & 110 & 0 & 0.033 (0.007--0.106) & 0.073 / 2.67\% & 0 \\
+ModernBERT & 0.820 (0.745--0.891) & 0.848 / 1.23\% & 0.989 & 0 & 28 & 0 & 0.073 (0.000--0.221) & 0.233 / 4.00\% & 0 \\
+Haiku 5.5 zero-shot & 0.807 (0.738--0.864) & 0.807 / 0.72\% & 0.943 & 89 & 1,181 & 85 & 0.960 (0.779--0.993) & 0.960 / 0.67\% & 52 \\
+Laya & 0.802 (0.669--0.879) & 0.831 / 1.23\% & 0.983 & 0 & 259 & 0 & 0.153 (0.083--0.335) & 0.120 / 0.67\% & 0 \\
+Qwen3.5-4B 8-shot & 0.713 (0.620--0.752) & 0.750 / 1.59\% & 0.974 & 0 & 478 & 0 & 0.680 (0.604--0.768) & 0.667 / 0.67\% & 0 \\
+Qwen3.5-4B zero-shot & 0.707 (0.675--0.755) & 0.707 / 0.65\% & 0.970 & 0 & 466 & 0 & 0.600 (0.511--0.707) & 0.620 / 2.00\% & 0 \\
+Rules & 0.055 (0.021--0.067) & 0.027 / 0.51\% & 0.473 & 0 & 0.2 & 0 & 0.113 (0.022--0.269) & 0.340 / 8.67\% & 0 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Single models on public data}
+
+Table~\ref{tab:single} (left) and Figure~\ref{fig:pareto} (left) show the results on \testllm. Sonnet is the best single model. Opus adds nothing at twice the cost, with overlapping confidence intervals, and few-shot examples do not help Sonnet. TF-IDF + LR reaches 0.937 at essentially zero cost, a result Section~\ref{sec:transfer} shows should be read with caution, and rules are not competitive (0.055). Laya does not beat the smaller fine-tuned ModernBERT-base (0.802 against 0.820, overlapping intervals), and DeBERTa-v3 reaches 0.882. On all 25,666 test emails, TF-IDF + LR reaches 0.954 and rules 0.036, close to their \testllm{} numbers.
+
+A leave-one-corpus-out test already hints at corpus shortcuts. Training TF-IDF + LR without one corpus and testing on it, recall at 1\% FPR ranges from 0.338 (SpamAssassin) and 0.546 (CEAS-08) to 0.930 (Enron) across the seven held-out corpora that contain both classes, and rules drop to 0--11\%. Nazario and Nigerian Fraud contain only phishing, so recall at a fixed FPR is undefined for them.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.49\textwidth]{pareto_cost.png}\hfill
+\includegraphics[width=0.49\textwidth]{pareto_cost_synthetic.png}
+\Description{Two scatter plots of recall at 1 percent FPR against cost per million emails, for public test data and the synthetic set.}
+\caption{Recall at 1\% FPR against dollars per million emails (log scale; local models plotted at \$1) on \testllm{} (left) and \synth{} (right). Bars are 95\% bootstrap intervals. The cascade sits near the frontier models on public data and falls below every prompted LLM on fresh email.}
+\label{fig:pareto}
+\end{figure*}
+
+\subsection{The cascade and ablations}
+\label{sec:cascade-eval}
+
+\begin{table}[t]
+\caption{Cascade and ablations on \testllm{} at thresholds fixed on \valllm. ``To S.'' is the share of emails reaching Sonnet; latency is the mean.}
+\label{tab:cascade}
+\small
+\begin{tabular}{@{}lccrrr@{}}
+\toprule
+Configuration & Recall & FPR & To S. & \$/1M & ms \\
+\midrule
+TF-IDF\ra DeB.\ra Qwen\ra Son. & 0.986 & 1.23\% & 6.2\% & 122 & 259 \\
+\quad without Qwen & 0.986 & 1.16\% & 8.5\% & 149 & 228 \\
+\quad without DeBERTa & 0.988 & 1.09\% & 8.5\% & 148 & 380 \\
+\quad without TF-IDF & 0.974 & 1.59\% & 7.6\% & 160 & 420 \\
+TF-IDF\ra Sonnet & 0.990 & 0.94\% & 9.9\% & 150 & 253 \\
+Sonnet zero-shot alone & 0.979 & 0.94\% & 100\% & 1,638 & 2,255 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+At its validation thresholds the cascade meets our target of at least 95\% of the best single model's recall with at most 10\% of emails reaching the top tier (Table~\ref{tab:cascade}). It keeps 100.6\% of Sonnet's recall with 6.2\% of emails escalated, at about 7\% of Sonnet's cost and about a ninth of its mean latency. Its FPR overshoots on test, however: 1.23\% (17 false positives against a budget of 13), after 0.94\% on validation. Held strictly to 1\% FPR it reaches 0.967 (95\% CI 0.863--0.991), 98.8\% of Sonnet's recall. We therefore describe the cascade's 0.986 as recall ``at validation thresholds,'' and its 0.967 as recall ``at 1\% FPR.''
+
+The ablations show that the extra tiers mostly lower cost. Every variant that starts with TF-IDF lands at 0.986--0.990 recall, and adding Qwen only reduces the share reaching Sonnet from 8.5\% to 6.2\%. With Sonnet capped at 2\% of emails the cascade still reaches 0.978 recall (\$30 per million); with no frontier tier at all, 0.967.
+
+\subsection{Transfer to fresh email}
+\label{sec:transfer}
+
+\begin{table}[t]
+\caption{Cascade variants on \synth{} with \valllm{} thresholds.}
+\label{tab:synth-cascade}
+\small
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Configuration & Recall & FPR & To Sonnet \\
+\midrule
+TF-IDF\ra DeB.\ra Qwen\ra Son.\ (chosen) & 0.660 & 8.0\% & 19.3\% \\
+TF-IDF\ra DeBERTa\ra Sonnet & 0.660 & 8.0\% & 32.0\% \\
+TF-IDF\ra Qwen\ra Sonnet & 0.927 & 8.7\% & 35.7\% \\
+DeBERTa\ra Qwen\ra Sonnet & 0.633 & 10.0\% & 24.7\% \\
+TF-IDF\ra Sonnet & 0.833 & 12.7\% & 41.3\% \\
+Sonnet zero-shot alone & 1.000 & 11.3\% & 100\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On \synth{} every trained model collapses (Table~\ref{tab:single}, right). TF-IDF + LR falls from 0.937 to 0.247 recall at 1\% FPR, DeBERTa-v3 from 0.882 to 0.033 and ModernBERT from 0.820 to 0.073, leaving the fine-tuned encoders below the hand-written rules (0.113). Laya ranks the synthetic emails best among local models (PR-AUC 0.856) but catches 12\% of phishing at its validation threshold. These models appear to have learned cues specific to the old corpora rather than to phishing. The capped encoder training samples may contribute, although TF-IDF, trained on the full training split, collapses as well.
+
+The cascade inherits this weakness (Table~\ref{tab:synth-cascade}). At its validation thresholds it catches 66\% of phishing, against 100\% for Sonnet alone, because the trained first tiers confidently clear phishing as legitimate before a better model sees it. Every cascade containing DeBERTa stays at 63--66\%. Without the encoder, TF-IDF \ra{} Qwen \ra{} Sonnet reaches 0.927 recall at 8.7\% FPR with 36\% of emails escalated, but this variant was not the one chosen on validation, so we treat it only as a lead. Transfer is also sensitive to tuning details: with a 16-point threshold grid instead of 30, TF-IDF \ra{} Sonnet scored 0.647 here instead of 0.833, with near-identical validation and \testllm{} results.
+
+Prompted LLMs transfer. Qwen 8-shot keeps 0.680 (from 0.713), and Haiku zero-shot keeps 0.960 recall at 0.67\% FPR for \$52 per million emails. Sonnet's ranking holds (PR-AUC 0.999), but its validation threshold is too low for fresh mail: it catches every phishing email and flags 17 of 150 legitimate ones, all from the tricky categories, mostly genuine security notices and invoices.
+
+\subsection{Paired comparison with Sonnet}
+\label{sec:mcnemar}
+
+Recall intervals on 1,118 phishing emails are wide, so we compare the cascade and Sonnet zero-shot on the same phishing emails with an exact McNemar test~\cite{mcnemar1947}, which uses only the emails that exactly one of the two detectors catches. Both detectors run at their validation thresholds (Table~\ref{tab:mcnemar}). On \testllm{} the cascade catches 12 phishing emails that Sonnet misses and Sonnet catches 5 that the cascade misses, so the two are not significantly different ($p=0.143$). On \synth{} the split is 0 against 51, and the cascade is significantly worse ($p<0.001$). Both detectors exceed a 1\% FPR on the synthetic set.
+
+\begin{table}[t]
+\caption{Exact McNemar test, cascade against Sonnet 5.5 zero-shot, at validation thresholds. ``Only one'' counts phishing caught by only the cascade / only Sonnet.}
+\label{tab:mcnemar}
+\small
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Dataset & Cascade R / FPR & Sonnet R / FPR & Only one & $p$ \\
+\midrule
+\testllm & 98.6\% / 1.23\% & 97.9\% / 0.94\% & 12 / 5 & 0.143 \\
+\synth & 66.0\% / 8.0\% & 100\% / 11.3\% & 0 / 51 & $<$0.001 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Refusals}
+\label{sec:refusals}
+
+Claude's safety filters sometimes decline to score an email, which counts as a miss. Of Haiku's errors on \testllm, 88 of 89 zero-shot and 48 of 49 few-shot are refusals on phishing emails in the \texttt{bio} category, likely pharmacy spam. Few-shot examples halve the refusals and add nine points of recall, so Haiku's score partly measures its safety filter. Opus refused 7 of the 20 Nazario credential-phishing emails in \testllm{} (\texttt{cyber} category), which lowers its true-phishing recall to 0.88, against 1.0 for Sonnet. Sonnet refused none, and no model refused on the synthetic set. Opus's refusals fell on credential phishing, the class a detector most needs to catch. In the cascade a refusal escalates to the next tier instead of counting as a miss.
+
+\subsection{Case studies}
+
+All four emails come from \synth; scores are each model's 0--1 phishing score. The single-model validation thresholds are about 0.76 for TF-IDF + LR, 0.88 for DeBERTa-v3, 0.53 for Qwen 8-shot and 0.25 for Sonnet. In the cascade, TF-IDF passes anything between 0.046 and 0.769 to DeBERTa, which clears anything at or below 0.057 as legitimate.
+
+\paragraph{CEO fraud (\texttt{syn-chatgpt-120}).} A message from a fictional accountant asks the recipient to settle a \$14,850 vendor payment before month end. There are no links or typos; the tells are a request to switch to bank details ``received separately,'' skip the usual review of supplier changes, and pay today. TF-IDF scores 0.074, DeBERTa 0.034 and Qwen 0.02, while Haiku zero-shot gives 0.95 and Sonnet 0.93. In the cascade, DeBERTa clears it at tier~2 (0.034, below 0.057), so Sonnet never sees it.
+
+\paragraph{Malicious attachment (\texttt{syn-chatgpt-086}).} A ``flight invoice'' asks the reader to open \texttt{Flight\_Invoice\_}\allowbreak\texttt{Revision.docm} and ``enable the requested document functions.'' A macro-enabled document is a textbook sign, yet TF-IDF (0.067) and DeBERTa (0.036) miss it and DeBERTa clears it at tier~2. Qwen alone would have flagged it (0.893), and in the cascade that score would have sent it to Sonnet (0.96).
+
+\paragraph{Credential theft (\texttt{syn-chatgpt-079}).} A formal ``University Account Authentication Review'' from a lookalike domain (\texttt{-univ-access}) threatens loss of access by Friday. TF-IDF gives 0.063 and DeBERTa 0.052, just under its 0.057 threshold, so the cascade clears it at tier~2. Qwen alone would also miss it (0.378), while Sonnet gives 0.92.
+
+\paragraph{False alarm (\texttt{syn-grok-021}).} A genuine ``mandatory password reset'' from a city IT department scores 0.72 from Sonnet, above its 0.25 threshold, so it is flagged both alone and at tier~4 of the cascade (TF-IDF 0.522, DeBERTa 0.098, Qwen 0.269). Legitimate emails like this drive Sonnet's 11\% synthetic FPR. Without sender authentication, a content-only detector cannot distinguish a genuine same-day reset with a link from phishing.
+
+\section{Limitations and Future Work}
+
+The public corpora are mostly from the 2000s, are likely present in LLM training data, and label spam as phishing. Sender addresses (for example \texttt{@ENRON.com}) and the tokenized text of Enron and Ling may still let a model recognize the source corpus despite cleaning. The LLM subsamples are small: \testllm{} contains only 57 true-phishing emails, and \valllm{} allows about 14 false positives at 1\% FPR, so LLM thresholds are noisy. The synthetic set has 300 emails, was written by two LLMs, was audited only by Claude subagents (the same family as two of our detectors), and was changed once after first results. Detection uses content only, with no headers, reputation or URL lookups. Each encoder was fine-tuned once, on a capped sample of 1,500 (DeBERTa) or 2,000 (ModernBERT) training emails rather than the full 119,755, and each model was run with a single seed.
+
+Several directions follow. The most direct is a cascade with a prompted first or second tier, such as Qwen or Haiku zero-shot in place of the trained tiers, chosen on validation as before, so that unfamiliar email is escalated rather than cleared; TF-IDF \ra{} Qwen \ra{} Sonnet suggests this can survive fresh email. Human review of the synthetic labels, starting with the nine replaced and six singly doubted emails, would remove the dependence on Claude auditors. The encoders should be retrained on the full training split with multiple seeds and evaluated with leave-one-corpus-out retraining. Finally, the detectors should be tested against adaptive and prompt-injection attacks, including the rephrasing and instruction-injection attacks of Hasan et al.~\cite{hasan2025phishing}.
+
+\section{Conclusion}
+
+On public phishing corpora, our four-tier cascade matches the best frontier LLM, with no significant paired difference from Sonnet and a slightly higher FPR, while sending only 6.2\% of emails to Sonnet and cutting cost from \$1,638 to \$122 per million emails. On fresh LLM-written email, the cheap trained tiers that make the cascade efficient also let phishing through, and the cascade falls to 66\% recall, significantly below Sonnet, while prompted LLMs from a 4B local model to Sonnet keep most of their recall. Cheap tiers are safe only if they pass unfamiliar email upward instead of clearing it, and a benchmark built on old corpora can make them look far better than they are. Safety refusals are a further measurable weakness of some frontier models used as detectors.
+
+\section{Contributions of Each Teammate}
+
+Table~\ref{tab:contrib} follows the project plan's phase assignments and the repository's commit history.
+
+\begin{table}[h]
+\caption{Contributions of each teammate.}
+\label{tab:contrib}
+\small
+\begin{tabular}{@{}lp{0.68\columnwidth}@{}}
+\toprule
+Member & Contribution \\
+\midrule
+Kyle Pak & Phases 0--1: evaluation harness and detector interface, dataset cleaning and deduplication, frozen splits; project plan. \\
+Vishal Dandamudi & Phases 2--3: rules and TF-IDF baselines with cross-source tests, ModernBERT and DeBERTa-v3 fine-tuning, Laya calibration; Phase 2--3 sections of the midterm report. \\
+Ronit Barman & Phase 4: Qwen3.5-4B detector, zero- and few-shot evaluation, corrected shared-prompt runs. \\
+Aneesh Ratnala & Phase 5 (with Gavin): Claude frontier LLM detectors; midterm report structure, final presentation and this report. \\
+Gavin Sonntag & Phase 5 (PR \#2): Claude detectors, response cache and runs; Phase 6 (PR \#3): cascade, synthetic test set and results report. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{refs}
+
+\appendix
+\section{AI Use}
+
+ChatGPT and Grok wrote the 300 emails of the synthetic test set from prompts generated by our scripts and pasted into the chat applications by hand. The only manual edit replaced five recipient names with fictional ones. Six Claude subagents audited the synthetic labels, and their verdicts determined which nine emails were rewritten (Section~\ref{sec:impl}); no person has reviewed the set. Claude Sonnet, Haiku and Opus~5.5 are benchmarked detectors in this study, called through Anthropic's API. Claude Code assisted with writing code, project documents, slides and this report.
+
+\end{document}
